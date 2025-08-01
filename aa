@@ -1,0 +1,137 @@
+# === ЗАВИСИМОСТИ ===
+# pip install python-telegram-bot==20.0 requests ta pandas
+
+import requests, asyncio, pandas as pd
+from telegram import Bot
+from telegram.constants import ParseMode
+from ta.trend import EMAIndicator, MACD
+from ta.momentum import RSIIndicator
+from datetime import datetime, timedelta
+
+# === НАСТРОЙКИ ===
+TELEGRAM_TOKEN = '7903849884:AAF_G0WZnrhnoVG73c_UJu1pwt0CGOvoK_I'
+CHAT_ID = 6702819831
+CHECK_INTERVAL = 600  # 10 минут между циклами анализа
+SIGNAL_COOLDOWN_MIN = 180  # сигналы по одной монете не чаще чем раз в 3 часа
+last_signals = {}
+
+# === ТРЕБОВАНИЯ ===
+RSI_LONG = 65  # строже
+RSI_SHORT = 35  # строже
+MIN_VOLUME = 100000  # строже
+TARGET_MOVE = 0.20
+STOP_LOSS_RATIO = 1/3
+
+bot = Bot(token=TELEGRAM_TOKEN)
+
+# === ЗАГРУЗКА ПАР ===
+def get_binance_symbols():
+    url = "https://api.binance.com/api/v3/exchangeInfo"
+    r = requests.get(url)
+    data = r.json()['symbols']
+    return set(s['symbol'].upper() for s in data if s['quoteAsset'] == 'USDT' and s['status'] == 'TRADING')
+
+def get_mexc_futures_symbols():
+    url = "https://contract.mexc.com/api/v1/contract/detail"
+    r = requests.get(url)
+    data = r.json().get('data', [])
+    return set(i['symbol'].replace('_','').upper() for i in data if i['quoteCoin'] == 'USDT')
+
+# === ГРАФИКИ ===
+def get_binance_klines(symbol):
+    url = f"https://api.binance.com/api/v3/klines"
+    params = {'symbol': symbol, 'interval': '5m', 'limit': 100}
+    r = requests.get(url, params=params)
+    if r.status_code != 200:
+        return None
+    df = pd.DataFrame(r.json(), columns=[
+        'time','open','high','low','close','volume',
+        'close_time','qav','trades','tbb','tbq','ignore'])
+    df['close'] = df['close'].astype(float)
+    df['high'] = df['high'].astype(float)
+    df['volume'] = df['volume'].astype(float)
+    return df
+
+# === СООБЩЕНИЕ ===
+async def send_signal(symbol, side, entry, tp, sl):
+    emoji = "🟢" if side == "LONG" else "🔴"
+    msg = (
+        f"{emoji} <b>{side} сигнал</b>\n\n"
+        f"🪙 <b>{symbol}</b>\n"
+        f"🎯 Вход: <code>{entry:.4f}</code>\n"
+        f"🎯 TP: <code>{tp:.4f}</code>\n"
+        f"🛑 SL: <code>{sl:.4f}</code>"
+    )
+    await bot.send_message(chat_id=CHAT_ID, text=msg, parse_mode=ParseMode.HTML)
+
+# === ЛОГИКА СИГНАЛА ===
+def analyze(df, symbol):
+    ema = EMAIndicator(df['close'], window=20).ema_indicator()
+    rsi = RSIIndicator(df['close'], window=14).rsi()
+    macd_line = MACD(df['close']).macd()
+    macd_signal = MACD(df['close']).macd_signal()
+
+    price = df['close'].iloc[-1]
+    volume = df['volume'].iloc[-1]
+    rsi_now = rsi.iloc[-1]
+    ema_now = ema.iloc[-1]
+    macd_now = macd_line.iloc[-1]
+    macd_sig_now = macd_signal.iloc[-1]
+    recent_high = df['high'].max()
+
+    if volume < MIN_VOLUME:
+        print("✖ Объём низкий")
+        return None
+    if price > recent_high * 0.975:
+        print("✖ На хаях")
+        return None
+    if abs(price - ema_now) / price > 0.01:
+        print("✖ EMA далеко")
+        return None
+
+    last = last_signals.get(symbol)
+    if last and datetime.utcnow() - last < timedelta(minutes=SIGNAL_COOLDOWN_MIN):
+        print("✖ Недавний сигнал")
+        return None
+
+    if rsi_now > RSI_LONG and price > ema_now and macd_now > macd_sig_now:
+        last_signals[symbol] = datetime.utcnow()
+        tp = price * (1 + TARGET_MOVE)
+        sl = price * (1 - TARGET_MOVE * STOP_LOSS_RATIO)
+        return dict(symbol=symbol, side="LONG", entry=price, tp=tp, sl=sl)
+
+    elif rsi_now < RSI_SHORT and price < ema_now and macd_now < macd_sig_now:
+        last_signals[symbol] = datetime.utcnow()
+        tp = price * (1 - TARGET_MOVE)
+        sl = price * (1 + TARGET_MOVE * STOP_LOSS_RATIO)
+        return dict(symbol=symbol, side="SHORT", entry=price, tp=tp, sl=sl)
+
+    print("✖ Нет сигнала")
+    return None
+
+# === ОСНОВНОЙ ЦИКЛ ===
+async def run():
+    mexc = get_mexc_futures_symbols()
+    binance = get_binance_symbols()
+    pairs = sorted(mexc.intersection(binance))
+
+    while True:
+        print(f"\n🕒 [{datetime.now().strftime('%H:%M:%S')}] Анализ {len(pairs)} монет...")
+        for symbol in pairs:
+            print(f"🔍 {symbol}", end=" → ")
+            df = get_binance_klines(symbol)
+            if df is None or df.empty:
+                print("нет данных.")
+                continue
+
+            result = analyze(df, symbol)
+            if result:
+                print(f"📢 Сигнал {result['side']}")
+                await send_signal(**result)
+            else:
+                continue
+
+        await asyncio.sleep(CHECK_INTERVAL)
+
+if __name__ == "__main__":
+    asyncio.run(run())
